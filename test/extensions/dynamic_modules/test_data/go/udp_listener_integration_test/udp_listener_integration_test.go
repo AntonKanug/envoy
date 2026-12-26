@@ -1,6 +1,8 @@
 package main
 
 import (
+	"time"
+
 	sdk "github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go"
 	_ "github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go/abi"
 	"github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go/shared"
@@ -11,10 +13,72 @@ func init() {
 		"echo_datagram":    &echoDatagramConfigFactory{},
 		"rewrite_datagram": &rewriteDatagramConfigFactory{},
 		"load_shed_point":  &loadShedPointConfigFactory{},
+		"session_log":      &sessionLogConfigFactory{},
 	})
 }
 
 func main() {}
+
+type sessionLogConfigFactory struct{}
+
+func (*sessionLogConfigFactory) Create(handle shared.UdpListenerFilterConfigHandle,
+	config []byte) (shared.UdpListenerFilterFactory, error) {
+	host := string(config)
+	start := shared.UdpListenerAccessLogRecord{
+		LogType:       shared.UdpListenerAccessLogStart,
+		LocalAddress:  host + ":443",
+		RemoteAddress: host + ":12345",
+		StartTime:     time.Unix(1700000000, 123000000),
+	}
+	if !handle.EmitAccessLog(start) {
+		handle.Log(shared.LogLevelInfo, "UDP session access logging disabled")
+		return &shared.EmptyUdpListenerFilterFactory{}, nil
+	}
+	return &sessionLogFactory{handle: handle, start: start, rejectedPeer: host + ":12346"}, nil
+}
+
+type sessionLogFactory struct {
+	handle       shared.UdpListenerFilterConfigHandle
+	start        shared.UdpListenerAccessLogRecord
+	rejectedPeer string
+}
+
+func (f *sessionLogFactory) Create(worker shared.UdpListenerFilterHandle) shared.UdpListenerFilter {
+	if worker.GetWorkerIndex() != 0 {
+		return &shared.EmptyUdpListenerFilter{}
+	}
+	// Use the retained config handle from a goroutine after config creation has returned.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		record := f.start
+		record.LogType = shared.UdpListenerAccessLogPeriodic
+		record.Duration = 500 * time.Millisecond
+		record.BytesReceived, record.BytesSent = 10, 20
+		f.handle.EmitAccessLog(record)
+
+		record.LogType = shared.UdpListenerAccessLogEnd
+		record.Duration = 1500 * time.Millisecond
+		record.BytesReceived, record.BytesSent = 30, 40
+		record.ResponseCode, record.ResponseCodeDetails = 200, "complete"
+		record.DynamicMetadata = map[string]any{"session": map[string]any{"id": "abc"}}
+		f.handle.EmitAccessLog(record)
+
+		// A separate session is rejected before admission.
+		record = f.start
+		record.LogType = shared.UdpListenerAccessLogEnd
+		record.RemoteAddress = f.rejectedPeer
+		record.ResponseCode, record.ResponseCodeDetails = 403, "denied"
+		f.handle.EmitAccessLog(record)
+	}()
+	<-done
+	return &shared.EmptyUdpListenerFilter{}
+}
+
+func (f *sessionLogFactory) OnDestroy() {
+	f.handle.Log(shared.LogLevelInfo, "UDP session log accepted during destruction: %t",
+		f.handle.EmitAccessLog(f.start))
+}
 
 type echoDatagramConfigFactory struct {
 	shared.EmptyUdpListenerFilterConfigFactory

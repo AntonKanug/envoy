@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <utility>
 
 #include "envoy/event/dispatcher.h"
 
@@ -21,7 +22,7 @@ namespace DynamicModules {
  * The owner initializes the target once it is held by a shared pointer and before the module can
  * commit an event, and clears it at the start of its teardown. Events committed before the target
  * is initialized or after it is cleared are dropped, and so are events that run after the owner is
- * destroyed. Events that are delivered call Owner::onScheduled(uint64_t) on the owner's thread.
+ * destroyed. Delivered events run on the owner's thread.
  */
 template <class Owner> class DynamicModuleSchedulerTarget {
 public:
@@ -51,6 +52,14 @@ public:
    * @param event_id the module defined ID of the event.
    */
   void commit(uint64_t event_id) {
+    post([event_id](Owner& owner) { owner.onScheduled(event_id); });
+  }
+
+  /**
+   * Posts a callback with owned data from any thread. Returns false if the target is inactive.
+   * The callback runs only if the owner is still alive when the dispatcher processes it.
+   */
+  template <class Callback> bool post(Callback callback) {
     // The lock keeps the dispatcher alive across `post`, since the owner clears the pointer under
     // the same lock before the dispatcher can be destroyed.
     // TODO(wbpcode): find a lock-free way to do this, for example an atomic dispatcher pointer plus
@@ -59,13 +68,14 @@ public:
     // destroyed before post() runs.
     absl::MutexLock lock(mutex_);
     if (dispatcher_ == nullptr) {
-      return;
+      return false;
     }
-    dispatcher_->post([owner = owner_, event_id]() {
+    dispatcher_->post([owner = owner_, callback = std::move(callback)]() mutable {
       if (std::shared_ptr<Owner> owner_shared = owner.lock()) {
-        owner_shared->onScheduled(event_id);
+        callback(*owner_shared);
       }
     });
+    return true;
   }
 
 private:

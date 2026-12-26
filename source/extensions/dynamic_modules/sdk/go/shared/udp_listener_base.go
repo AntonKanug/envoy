@@ -1,6 +1,8 @@
 //go:generate mockgen -source=udp_listener_base.go -destination=mocks/mock_udp_listener_base.go -package=mocks
 package shared
 
+import "time"
+
 // UdpListenerFilterStatus controls whether Envoy continues UDP listener filter iteration.
 type UdpListenerFilterStatus int32
 
@@ -47,8 +49,45 @@ type UdpListenerFilterHandle interface {
 	Log(level LogLevel, format string, args ...any)
 }
 
-// UdpListenerFilterConfigHandle exposes host services during UDP listener filter config creation.
+// UdpListenerAccessLogType identifies a session event in envoy_dynamic_module_type_access_log_type.
+type UdpListenerAccessLogType uint32
+
+const (
+	// UdpListenerAccessLogStart reports admission as DownstreamStart.
+	UdpListenerAccessLogStart UdpListenerAccessLogType = 4
+	// UdpListenerAccessLogPeriodic reports a snapshot as UdpPeriodic.
+	UdpListenerAccessLogPeriodic UdpListenerAccessLogType = 12
+	// UdpListenerAccessLogEnd reports rejection or termination as UdpSessionEnd.
+	UdpListenerAccessLogEnd UdpListenerAccessLogType = 13
+)
+
+// UdpListenerAccessLogRecord is a snapshot of a session managed by the module.
+// The module supplies both downstream addresses as numeric IP:port strings, with brackets
+// around IPv6 addresses. Duration and byte counts are cumulative since StartTime.
+// StartTime and the snapshot time must fit in nonnegative signed Unix nanoseconds.
+type UdpListenerAccessLogRecord struct {
+	LogType       UdpListenerAccessLogType
+	LocalAddress  string
+	RemoteAddress string
+	StartTime     time.Time
+	Duration      time.Duration
+	BytesReceived uint64
+	BytesSent     uint64
+	// A zero response code leaves the status unset. Details must not contain CR or LF.
+	ResponseCode        uint32
+	ResponseCodeDetails string
+	// DynamicMetadata holds JSON-compatible fields for envoy.filters.udp_listener.dynamic_modules.
+	// Only include data that is safe to log.
+	DynamicMetadata map[string]any
+}
+
+// UdpListenerFilterConfigHandle exposes host services scoped to a UDP listener filter config.
 type UdpListenerFilterConfigHandle interface {
+	// EmitAccessLog queues a snapshot for the configured access loggers from any goroutine.
+	// Envoy copies the record before returning. It returns false if logging is disabled, the
+	// record is invalid or the config has been destroyed. Filters or teardown may drop queued logs.
+	EmitAccessLog(record UdpListenerAccessLogRecord) bool
+
 	// DefineHistogram defines a histogram metric during config creation.
 	DefineHistogram(name string) (MetricID, MetricsResult)
 	// DefineGauge defines a gauge metric during config creation.

@@ -5,11 +5,21 @@ package abi
 #include <stdint.h>
 #include <stdlib.h>
 #include "../../../abi/abi.h"
+
+// Pass the record by value across cgo so Go does not pass a pointer to Go buffer pointers.
+static inline bool udp_listener_access_logger_emit(
+    envoy_dynamic_module_type_udp_listener_access_logger_module_ptr logger,
+    envoy_dynamic_module_type_udp_listener_access_log_record record) {
+  return envoy_dynamic_module_callback_udp_listener_access_logger_emit(logger, &record);
+}
 */
 import "C"
 
 import (
+	"encoding/json"
 	"runtime"
+	"sync"
+	"time"
 	"unsafe"
 
 	sdk "github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go"
@@ -217,6 +227,60 @@ func (h *dymUdpListenerFilterHandle) Log(level shared.LogLevel, format string, a
 
 type dymUdpListenerConfigHandle struct {
 	hostConfigPtr C.envoy_dynamic_module_type_udp_listener_filter_config_envoy_ptr
+	loggerMu      sync.RWMutex
+	logger        C.envoy_dynamic_module_type_udp_listener_access_logger_module_ptr
+}
+
+func (h *dymUdpListenerConfigHandle) EmitAccessLog(record shared.UdpListenerAccessLogRecord) bool {
+	// UnixNano is undefined for timestamps outside the int64 nanosecond range.
+	start := record.StartTime.UnixNano()
+	if !time.Unix(0, start).Equal(record.StartTime) {
+		return false
+	}
+	var metadata []byte
+	if len(record.DynamicMetadata) != 0 {
+		// Skip serialization when disabled. A custom JSON marshaler can call module code,
+		// so do not hold the lock during marshaling.
+		h.loggerMu.RLock()
+		enabled := h.logger != nil
+		h.loggerMu.RUnlock()
+		if !enabled {
+			return false
+		}
+		var err error
+		metadata, err = json.Marshal(record.DynamicMetadata)
+		if err != nil {
+			return false
+		}
+	}
+
+	h.loggerMu.RLock()
+	defer h.loggerMu.RUnlock()
+	if h.logger == nil {
+		return false
+	}
+	snapshot := C.envoy_dynamic_module_type_udp_listener_access_log_record{
+		log_type:              C.envoy_dynamic_module_type_access_log_type(record.LogType),
+		local_address:         stringToModuleBuffer(record.LocalAddress),
+		remote_address:        stringToModuleBuffer(record.RemoteAddress),
+		start_time_unix_ns:    C.int64_t(start),
+		duration_ns:           C.int64_t(record.Duration),
+		bytes_received:        C.uint64_t(record.BytesReceived),
+		bytes_sent:            C.uint64_t(record.BytesSent),
+		response_code:         C.uint32_t(record.ResponseCode),
+		response_code_details: stringToModuleBuffer(record.ResponseCodeDetails),
+		dynamic_metadata_json: bytesToModuleBuffer(metadata),
+	}
+	return bool(C.udp_listener_access_logger_emit(h.logger, snapshot))
+}
+
+func (h *dymUdpListenerConfigHandle) closeAccessLogger() {
+	h.loggerMu.Lock()
+	defer h.loggerMu.Unlock()
+	if h.logger != nil {
+		C.envoy_dynamic_module_callback_udp_listener_access_logger_delete(h.logger)
+		h.logger = nil
+	}
 }
 
 func (h *dymUdpListenerConfigHandle) DefineHistogram(
@@ -346,7 +410,17 @@ func envoy_dynamic_module_on_udp_listener_filter_config_new(
 	nameString := envoyBufferToStringUnsafe(name)
 	configBytes := envoyBufferToBytesUnsafe(config)
 
-	configHandle := &dymUdpListenerConfigHandle{hostConfigPtr: hostConfigPtr}
+	configHandle := &dymUdpListenerConfigHandle{
+		hostConfigPtr: hostConfigPtr,
+		logger: C.envoy_dynamic_module_callback_udp_listener_filter_config_access_logger_new(
+			hostConfigPtr,
+		),
+	}
+	defer func() {
+		if modulePtr == nil {
+			configHandle.closeAccessLogger()
+		}
+	}()
 	factory, err := sdk.NewUdpListenerFilterFactory(configHandle, nameString, configBytes)
 	if err != nil {
 		configHandle.Log(shared.LogLevelWarn,
@@ -376,8 +450,9 @@ func envoy_dynamic_module_on_udp_listener_filter_config_destroy(
 	if configWrapper == nil {
 		return
 	}
+	defer udpListenerConfigManager.remove(unsafe.Pointer(configPtr))
+	configWrapper.configHandle.closeAccessLogger()
 	configWrapper.pluginFactory.OnDestroy()
-	udpListenerConfigManager.remove(unsafe.Pointer(configPtr))
 }
 
 //export envoy_dynamic_module_on_udp_listener_filter_new

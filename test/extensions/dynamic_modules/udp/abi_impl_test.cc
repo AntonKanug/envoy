@@ -1,3 +1,6 @@
+#include <chrono>
+#include <limits>
+#include <thread>
 #include <vector>
 
 #include "source/common/network/address_impl.h"
@@ -7,6 +10,8 @@
 #include "source/extensions/filters/udp/dynamic_modules/filter.h"
 
 #include "test/extensions/dynamic_modules/util.h"
+#include "test/mocks/access_log/mocks.h"
+#include "test/mocks/event/mocks.h"
 #include "test/mocks/network/mocks.h"
 #include "test/mocks/server/overload_manager.h"
 #include "test/test_common/status_utility.h"
@@ -582,6 +587,149 @@ TEST_F(DynamicModuleUdpListenerFilterAbiCallbackTest, GetWorkerIndex) {
   uint32_t worker_index =
       envoy_dynamic_module_callback_udp_listener_filter_get_worker_index(filterPtr());
   EXPECT_EQ(1u, worker_index);
+}
+
+TEST_F(DynamicModuleUdpListenerFilterAbiCallbackTest, AccessLoggingDisabled) {
+  EXPECT_EQ(nullptr, envoy_dynamic_module_callback_udp_listener_filter_config_access_logger_new(
+                         filter_config_.get()));
+}
+
+class UdpListenerAccessLogTest : public testing::Test {
+public:
+  using Record = envoy_dynamic_module_type_udp_listener_access_log_record;
+
+  static envoy_dynamic_module_type_module_buffer buffer(absl::string_view value) {
+    return {value.data(), value.size()};
+  }
+
+  DynamicModuleUdpListenerFilterConfigSharedPtr makeConfig() {
+    auto module = Extensions::DynamicModules::newDynamicModule(
+        Extensions::DynamicModules::testSharedObjectPath("udp_no_op", "c"), false);
+    EXPECT_OK(module);
+    envoy::extensions::filters::udp::dynamic_modules::v3::DynamicModuleUdpListenerFilter config;
+    config.set_filter_name("test_filter");
+    return std::make_shared<DynamicModuleUdpListenerFilterConfig>(
+        config, std::move(module.value()), *stats_.rootScope(),
+        OptRef<Server::LoadShedPointProvider>{},
+        std::make_unique<UdpListenerAccessLogs>(dispatcher_,
+                                                AccessLog::InstanceSharedPtrVector{log_}));
+  }
+
+  void SetUp() override {
+    config_ = makeConfig();
+    logger_ =
+        envoy_dynamic_module_callback_udp_listener_filter_config_access_logger_new(config_.get());
+    ASSERT_NE(nullptr, logger_);
+    record_.log_type = envoy_dynamic_module_type_access_log_type_UdpSessionEnd;
+    record_.local_address = buffer("127.0.0.1:4444");
+    record_.remote_address = buffer("192.0.2.1:5555");
+    record_.start_time_unix_ns = 1;
+    record_.duration_ns = 1'000'000;
+  }
+
+  void TearDown() override {
+    envoy_dynamic_module_callback_udp_listener_access_logger_delete(logger_);
+  }
+
+  Stats::IsolatedStoreImpl stats_;
+  testing::StrictMock<Event::MockDispatcher> dispatcher_;
+  std::shared_ptr<AccessLog::MockInstance> log_{
+      std::make_shared<testing::StrictMock<AccessLog::MockInstance>>()};
+  DynamicModuleUdpListenerFilterConfigSharedPtr config_;
+  envoy_dynamic_module_type_udp_listener_access_logger_module_ptr logger_{};
+  Record record_{};
+};
+
+TEST_F(UdpListenerAccessLogTest, CopiesSnapshotBeforeReturningToModuleThread) {
+  Event::PostCb posted;
+  EXPECT_CALL(dispatcher_, post(testing::_)).WillOnce([&](Event::PostCb cb) {
+    posted = std::move(cb);
+  });
+  std::string address = "192.0.2.2:1234";
+  std::string details = "closed";
+  std::string metadata = R"({"id":"original"})";
+  record_.remote_address = buffer(address);
+  record_.response_code_details = buffer(details);
+  record_.dynamic_metadata_json = buffer(metadata);
+  std::thread module_thread([&]() {
+    EXPECT_TRUE(envoy_dynamic_module_callback_udp_listener_access_logger_emit(logger_, &record_));
+  });
+  module_thread.join();
+
+  // Reuse the module's buffers and record before the dispatcher drains its queue.
+  address.front() = 'X';
+  details.front() = 'X';
+  metadata.front() = 'X';
+  record_ = {};
+  ASSERT_TRUE(posted);
+  EXPECT_CALL(*log_, log(testing::_, testing::_))
+      .WillOnce([](const Formatter::Context& context, const StreamInfo::StreamInfo& info) {
+        EXPECT_EQ(AccessLog::AccessLogType::UdpSessionEnd, context.accessLogType());
+        EXPECT_EQ(std::chrono::milliseconds(1), info.requestComplete());
+        EXPECT_EQ(info.requestComplete(), info.currentDuration());
+        ASSERT_NE(nullptr, info.downstreamAddressProvider().remoteAddress());
+        EXPECT_EQ("192.0.2.2:1234", info.downstreamAddressProvider().remoteAddress()->asString());
+        EXPECT_EQ("closed", info.responseCodeDetails().value_or(""));
+        const auto& fields = info.dynamicMetadata()
+                                 .filter_metadata()
+                                 .at("envoy.filters.udp_listener.dynamic_modules")
+                                 .fields();
+        EXPECT_EQ("original", fields.at("id").string_value());
+      });
+  posted();
+}
+
+TEST_F(UdpListenerAccessLogTest, PeriodicSnapshotHasElapsedTimeWithoutCompletion) {
+  record_.log_type = envoy_dynamic_module_type_access_log_type_UdpPeriodic;
+  EXPECT_CALL(dispatcher_, post(testing::_));
+  EXPECT_CALL(*log_, log(testing::_, testing::_))
+      .WillOnce([](const Formatter::Context& context, const StreamInfo::StreamInfo& info) {
+        EXPECT_EQ(AccessLog::AccessLogType::UdpPeriodic, context.accessLogType());
+        EXPECT_EQ(std::chrono::milliseconds(1), info.currentDuration());
+        EXPECT_FALSE(info.requestComplete().has_value());
+      });
+  EXPECT_TRUE(envoy_dynamic_module_callback_udp_listener_access_logger_emit(logger_, &record_));
+}
+
+TEST_F(UdpListenerAccessLogTest, ReplacementDropsPendingAndFutureRecordsFromOldHandle) {
+  Event::PostCb posted;
+  EXPECT_CALL(dispatcher_, post(testing::_)).WillOnce([&](Event::PostCb cb) {
+    posted = std::move(cb);
+  });
+  ASSERT_TRUE(envoy_dynamic_module_callback_udp_listener_access_logger_emit(logger_, &record_));
+  ASSERT_TRUE(posted);
+  config_ = makeConfig();
+  EXPECT_FALSE(envoy_dynamic_module_callback_udp_listener_access_logger_emit(logger_, &record_));
+  posted();
+}
+
+TEST_F(UdpListenerAccessLogTest, InvalidRecordsAreNotPosted) {
+  EXPECT_FALSE(envoy_dynamic_module_callback_udp_listener_access_logger_emit(nullptr, &record_));
+  EXPECT_FALSE(envoy_dynamic_module_callback_udp_listener_access_logger_emit(logger_, nullptr));
+  const auto emit = [&](auto field, auto value) {
+    Record invalid = record_;
+    invalid.*field = value;
+    return envoy_dynamic_module_callback_udp_listener_access_logger_emit(logger_, &invalid);
+  };
+  EXPECT_FALSE(emit(&Record::log_type, envoy_dynamic_module_type_access_log_type_TcpPeriodic));
+  EXPECT_FALSE(emit(&Record::local_address, buffer("127.0.0.1")));
+  EXPECT_FALSE(emit(&Record::remote_address, buffer("bad:1234")));
+  const auto embedded_null = buffer(absl::string_view("127.0.0.1\0x:1234", 16));
+  EXPECT_FALSE(emit(&Record::local_address, embedded_null));
+  EXPECT_FALSE(emit(&Record::remote_address, embedded_null));
+  EXPECT_FALSE(emit(&Record::start_time_unix_ns, -1));
+  EXPECT_FALSE(emit(&Record::duration_ns, -1));
+  EXPECT_FALSE(emit(&Record::duration_ns, std::numeric_limits<int64_t>::max()));
+  EXPECT_FALSE(emit(&Record::response_code_details, buffer("a\rb")));
+  EXPECT_FALSE(emit(&Record::response_code_details, buffer("a\nb")));
+  EXPECT_FALSE(emit(&Record::dynamic_metadata_json, buffer("null")));
+  EXPECT_FALSE(emit(&Record::dynamic_metadata_json, buffer("[]")));
+  EXPECT_FALSE(emit(&Record::dynamic_metadata_json, buffer("{")));
+  const envoy_dynamic_module_type_module_buffer invalid_buffer{nullptr, 1};
+  EXPECT_FALSE(emit(&Record::local_address, invalid_buffer));
+  EXPECT_FALSE(emit(&Record::remote_address, invalid_buffer));
+  EXPECT_FALSE(emit(&Record::response_code_details, invalid_buffer));
+  EXPECT_FALSE(emit(&Record::dynamic_metadata_json, invalid_buffer));
 }
 
 // Verifies the constructor auto-freezes stat creation so `define_*` returns `Frozen` after init.

@@ -1,15 +1,22 @@
 // NOLINT(namespace-envoy)
 #include "source/extensions/filters/udp/dynamic_modules/abi_impl.h"
 
+#include <limits>
+
 #include "envoy/network/address.h"
 
+#include "source/common/network/socket_impl.h"
 #include "source/common/network/utility.h"
+#include "source/common/protobuf/protobuf.h"
+#include "source/common/protobuf/utility.h"
 #include "source/common/stats/utility.h"
+#include "source/common/stream_info/stream_info_impl.h"
 #include "source/extensions/filters/udp/dynamic_modules/filter.h"
 
 using Envoy::Extensions::DynamicModules::MetricRegistry;
 using Envoy::Extensions::UdpFilters::DynamicModules::DynamicModuleUdpListenerFilter;
 using Envoy::Extensions::UdpFilters::DynamicModules::DynamicModuleUdpListenerFilterConfig;
+using Envoy::Extensions::UdpFilters::DynamicModules::UdpListenerAccessLogs;
 
 namespace {
 
@@ -24,9 +31,133 @@ void fillBufferChunks(const Envoy::Buffer::Instance& buffer,
   }
 }
 
+// Freeze the reported duration even for intermediate records, without marking them complete.
+class SessionStreamInfo : public Envoy::StreamInfo::StreamInfoImpl {
+public:
+  SessionStreamInfo(Envoy::TimeSource& time_source,
+                    const Envoy::Network::ConnectionInfoProviderSharedPtr& addresses,
+                    Envoy::SystemTime start, std::chrono::nanoseconds elapsed, bool complete)
+      : StreamInfoImpl(time_source, addresses,
+                       Envoy::StreamInfo::FilterState::LifeSpan::Connection),
+        elapsed_(elapsed) {
+    start_time_ = start;
+    if (complete) {
+      final_time_ = start_time_monotonic_;
+    }
+    start_time_monotonic_ -= elapsed;
+  }
+
+  std::optional<std::chrono::nanoseconds> currentDuration() const override { return elapsed_; }
+
+private:
+  const std::chrono::nanoseconds elapsed_;
+};
+
+absl::string_view view(envoy_dynamic_module_type_module_buffer buffer) {
+  return {buffer.ptr, buffer.length};
+}
+
 } // namespace
 
 extern "C" {
+
+envoy_dynamic_module_type_udp_listener_access_logger_module_ptr
+envoy_dynamic_module_callback_udp_listener_filter_config_access_logger_new(
+    envoy_dynamic_module_type_udp_listener_filter_config_envoy_ptr config_envoy_ptr) {
+  const auto& logs =
+      static_cast<DynamicModuleUdpListenerFilterConfig*>(config_envoy_ptr)->access_logs_;
+  return logs ? new UdpListenerAccessLogs::Handle(logs->target_) : nullptr;
+}
+
+void envoy_dynamic_module_callback_udp_listener_access_logger_delete(
+    envoy_dynamic_module_type_udp_listener_access_logger_module_ptr logger) {
+  delete static_cast<UdpListenerAccessLogs::Handle*>(logger);
+}
+
+bool envoy_dynamic_module_callback_udp_listener_access_logger_emit(
+    envoy_dynamic_module_type_udp_listener_access_logger_module_ptr logger,
+    const envoy_dynamic_module_type_udp_listener_access_log_record* record) {
+  using Envoy::AccessLog::AccessLogType;
+  if (!logger || !record || record->start_time_unix_ns < 0 || record->duration_ns < 0 ||
+      record->start_time_unix_ns > std::numeric_limits<int64_t>::max() - record->duration_ns) {
+    return false;
+  }
+  for (const auto buffer : {record->local_address, record->remote_address,
+                            record->response_code_details, record->dynamic_metadata_json}) {
+    if (buffer.ptr == nullptr && buffer.length != 0) {
+      return false;
+    }
+  }
+  AccessLogType type;
+  switch (record->log_type) {
+  case envoy_dynamic_module_type_access_log_type_DownstreamStart:
+    type = AccessLogType::DownstreamStart;
+    break;
+  case envoy_dynamic_module_type_access_log_type_UdpPeriodic:
+    type = AccessLogType::UdpPeriodic;
+    break;
+  case envoy_dynamic_module_type_access_log_type_UdpSessionEnd:
+    type = AccessLogType::UdpSessionEnd;
+    break;
+  default:
+    return false;
+  }
+
+  const auto local_address = view(record->local_address);
+  const auto remote_address = view(record->remote_address);
+  const auto details = view(record->response_code_details);
+  if (local_address.find('\0') != absl::string_view::npos ||
+      remote_address.find('\0') != absl::string_view::npos ||
+      details.find_first_of("\r\n") != absl::string_view::npos) {
+    return false;
+  }
+  auto local =
+      Envoy::Network::Utility::parseInternetAddressAndPortNoThrow(std::string(local_address));
+  auto remote =
+      Envoy::Network::Utility::parseInternetAddressAndPortNoThrow(std::string(remote_address));
+  if (!local || !remote) {
+    return false;
+  }
+  Envoy::Protobuf::Struct metadata;
+  const auto json = view(record->dynamic_metadata_json);
+  if (!json.empty()) {
+    const auto first = json.find_first_not_of(" \r\n\t");
+    if (first == absl::string_view::npos || json[first] != '{' ||
+        !Envoy::MessageUtil::loadFromJsonNoThrow(json, metadata).ok()) {
+      return false;
+    }
+  }
+
+  // No module buffers or config pointers may escape this call.
+  const auto& target = *static_cast<UdpListenerAccessLogs::Handle*>(logger);
+  return target->post([type, local = std::move(local), remote = std::move(remote),
+                       start = std::chrono::nanoseconds(record->start_time_unix_ns),
+                       elapsed = std::chrono::nanoseconds(record->duration_ns),
+                       received = record->bytes_received, sent = record->bytes_sent,
+                       code = record->response_code, details = std::string(details),
+                       metadata = std::move(metadata)](const UdpListenerAccessLogs::Loggers& logs) {
+    auto addresses = std::make_shared<Envoy::Network::ConnectionInfoSetterImpl>(local, remote);
+    SessionStreamInfo info(
+        logs.time_source_, addresses,
+        Envoy::SystemTime(std::chrono::duration_cast<Envoy::SystemTime::duration>(start)), elapsed,
+        type == AccessLogType::UdpSessionEnd);
+    info.addBytesReceived(received);
+    info.addBytesSent(sent);
+    if (code != 0) {
+      info.setResponseCode(code);
+    }
+    if (!details.empty()) {
+      info.setResponseCodeDetails(details);
+    }
+    if (!metadata.fields().empty()) {
+      info.setDynamicMetadata("envoy.filters.udp_listener.dynamic_modules", metadata);
+    }
+    const Envoy::Formatter::Context context{nullptr, nullptr, nullptr, {}, type};
+    for (const auto& log : logs.instances_) {
+      log->log(context, info);
+    }
+  });
+}
 
 size_t envoy_dynamic_module_callback_udp_listener_filter_get_datagram_data_chunks_size(
     envoy_dynamic_module_type_udp_listener_filter_envoy_ptr filter_envoy_ptr) {

@@ -5,6 +5,7 @@
 #include "test/extensions/dynamic_modules/util.h"
 #include "test/integration/base_overload_integration_test.h"
 #include "test/integration/integration.h"
+#include "test/test_common/logging.h"
 #include "test/test_common/network_utility.h"
 #include "test/test_common/utility.h"
 
@@ -34,7 +35,8 @@ public:
 
   void setup(const std::string& module_name = "udp_no_op",
              const std::string& filter_name = "test_filter",
-             const std::string& module_filter_config = "some_config") {
+             const std::string& module_filter_config = "some_config",
+             const std::string& access_log = "") {
     FakeUpstreamConfig::UdpConfig config;
     setUdpFakeUpstream(config);
 
@@ -68,7 +70,7 @@ typed_config:
           cluster: cluster_0
 )EOF");
 
-    config_helper_.addListenerFilter(filter_config);
+    config_helper_.addListenerFilter(filter_config + access_log);
 
     BaseIntegrationTest::initialize();
   }
@@ -145,6 +147,56 @@ TEST_P(DynamicModulesUdpIntegrationTest, MultipleDatagrams) {
     ASSERT_TRUE(fake_upstreams_[0]->waitForUdpDatagram(request_datagram));
     EXPECT_EQ(request, request_datagram.buffer_->toString());
   }
+}
+
+// The module owns the sessions. No datagram passes through Envoy's listener.
+TEST_P(DynamicModulesUdpIntegrationTest, GoSdkSessionAccessLogs) {
+  setDynamicModulesSearchPath("udp_listener_integration_test", "go");
+  const auto host = Network::Test::getLoopbackAddressUrlString(GetParam());
+  const auto events = TestEnvironment::temporaryPath(TestUtility::uniqueFilename("udp_events"));
+  const auto ends = TestEnvironment::temporaryPath(TestUtility::uniqueFilename("udp_ends"));
+  setup("udp_listener_integration_test", "session_log", host,
+        fmt::format(R"EOF(
+  access_log:
+  - name: envoy.access_loggers.file
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog
+      path: "{}"
+      log_format:
+        text_format_source:
+          inline_string: "%ACCESS_LOG_TYPE% %DURATION% %BYTES_RECEIVED% %BYTES_SENT%\n"
+  - name: envoy.access_loggers.file
+    filter:
+      log_type_filter:
+        types: [UdpSessionEnd]
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.access_loggers.file.v3.FileAccessLog
+      path: "{}"
+      log_format:
+        text_format_source:
+          inline_string: >
+            %DOWNSTREAM_LOCAL_ADDRESS% %DOWNSTREAM_REMOTE_ADDRESS% %START_TIME(%s.%3f)%
+            %RESPONSE_CODE% %RESPONSE_CODE_DETAILS%
+            %DYNAMIC_METADATA(envoy.filters.udp_listener.dynamic_modules:session:id)% %DOWNSTREAM_TLS_VERSION%
+)EOF",
+                    events, ends));
+
+  EXPECT_THAT(waitForAccessLogEntries(events, nullptr, 4),
+              testing::ElementsAre("DownstreamStart 0 0 0", "UdpPeriodic 500 10 20",
+                                   "UdpSessionEnd 1500 30 40", "UdpSessionEnd 0 0 0"));
+  EXPECT_THAT(waitForAccessLogEntries(ends, nullptr, 2),
+              testing::ElementsAre(
+                  fmt::format("{}:443 {}:12345 1700000000.123 200 complete abc -", host, host),
+                  fmt::format("{}:443 {}:12346 1700000000.123 403 denied - -", host, host)));
+  EXPECT_LOG_CONTAINS("info", "UDP session log accepted during destruction: false",
+                      test_server_.reset());
+}
+
+TEST_P(DynamicModulesUdpIntegrationTest, GoSdkSessionAccessLogsDisabled) {
+  setDynamicModulesSearchPath("udp_listener_integration_test", "go");
+  EXPECT_LOG_CONTAINS("info", "UDP session access logging disabled",
+                      setup("udp_listener_integration_test", "session_log",
+                            Network::Test::getLoopbackAddressUrlString(GetParam())));
 }
 
 TEST_P(DynamicModulesUdpIntegrationTest, GoSdkEchoDatagram) {
