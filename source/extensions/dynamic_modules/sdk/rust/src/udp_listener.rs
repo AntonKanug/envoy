@@ -22,12 +22,6 @@ use mockall::*;
 /// to the dynamic module.
 #[cfg_attr(any(test, feature = "mock"), automock)]
 pub trait EnvoyUdpListenerFilterConfig {
-  /// Obtain a handle during config creation to log module-managed sessions from any thread.
-  /// Returns `None` when this filter has no configured access logs.
-  fn new_access_logger(&self) -> Option<Box<dyn EnvoyUdpListenerAccessLogger>> {
-    None
-  }
-
   /// Define a new counter scoped to this filter config with the given name.
   fn define_counter(
     &mut self,
@@ -91,71 +85,6 @@ pub trait EnvoyUdpListenerFilterConfig {
   /// Returns `None` if the overload manager has no load shed point with the name or the listener
   /// of the filter bypasses the overload manager.
   fn get_load_shed_point(&self, name: &str) -> Option<Box<dyn EnvoyLoadShedPoint>>;
-}
-
-/// A snapshot of a module-managed UDP session. Both downstream addresses include a port,
-/// for example `192.0.2.1:443` or `[2001:db8::1]:443`. Byte counts are cumulative. The start
-/// time and duration must be nonnegative and their sum must fit in an `i64`.
-#[derive(Debug, Clone, Copy)]
-pub struct UdpListenerAccessLogRecord<'a> {
-  /// Use `DownstreamStart` for admission, `UdpPeriodic` for updates, and `UdpSessionEnd` for
-  /// rejection or termination.
-  pub log_type: abi::envoy_dynamic_module_type_access_log_type,
-  pub local_address: &'a str,
-  pub remote_address: &'a str,
-  pub start_time_unix_ns: i64,
-  pub duration_ns: i64,
-  pub bytes_received: u64,
-  pub bytes_sent: u64,
-  /// Zero if absent.
-  pub response_code: u32,
-  /// Empty if absent. Must not contain CR or LF.
-  pub response_code_details: &'a str,
-  /// JSON object under `envoy.filters.udp_listener.dynamic_modules`, or empty if absent.
-  pub dynamic_metadata_json: &'a str,
-}
-
-/// A thread-safe handle to one UDP listener configuration's access logs. Keeping a handle
-/// does not keep the configuration alive.
-#[cfg_attr(any(test, feature = "mock"), automock)]
-#[allow(clippy::needless_lifetimes)] // Mockall needs the explicit lifetime.
-pub trait EnvoyUdpListenerAccessLogger: Send + Sync {
-  /// Envoy copies the record before returning. Returns false for invalid records or a retired
-  /// configuration. A queued record can still be filtered out or dropped during teardown.
-  fn emit<'a>(&self, record: UdpListenerAccessLogRecord<'a>) -> bool;
-}
-
-struct EnvoyUdpListenerAccessLoggerImpl {
-  raw: abi::envoy_dynamic_module_type_udp_listener_access_logger_module_ptr,
-}
-
-// SAFETY: Envoy accepts concurrent calls to emit. Drop can run on any thread and releases the
-// handle exactly once after the last borrow ends.
-unsafe impl Send for EnvoyUdpListenerAccessLoggerImpl {}
-unsafe impl Sync for EnvoyUdpListenerAccessLoggerImpl {}
-
-impl Drop for EnvoyUdpListenerAccessLoggerImpl {
-  fn drop(&mut self) {
-    unsafe { abi::envoy_dynamic_module_callback_udp_listener_access_logger_delete(self.raw) }
-  }
-}
-
-impl EnvoyUdpListenerAccessLogger for EnvoyUdpListenerAccessLoggerImpl {
-  fn emit(&self, record: UdpListenerAccessLogRecord<'_>) -> bool {
-    let record = abi::envoy_dynamic_module_type_udp_listener_access_log_record {
-      log_type: record.log_type,
-      local_address: str_to_module_buffer(record.local_address),
-      remote_address: str_to_module_buffer(record.remote_address),
-      start_time_unix_ns: record.start_time_unix_ns,
-      duration_ns: record.duration_ns,
-      bytes_received: record.bytes_received,
-      bytes_sent: record.bytes_sent,
-      response_code: record.response_code,
-      response_code_details: str_to_module_buffer(record.response_code_details),
-      dynamic_metadata_json: str_to_module_buffer(record.dynamic_metadata_json),
-    };
-    unsafe { abi::envoy_dynamic_module_callback_udp_listener_access_logger_emit(self.raw, &record) }
-  }
 }
 
 /// The trait that represents the configuration for an Envoy UDP listener filter configuration.
@@ -264,16 +193,6 @@ impl EnvoyUdpListenerFilterConfigImpl {
 }
 
 impl EnvoyUdpListenerFilterConfig for EnvoyUdpListenerFilterConfigImpl {
-  fn new_access_logger(&self) -> Option<Box<dyn EnvoyUdpListenerAccessLogger>> {
-    let raw = unsafe {
-      abi::envoy_dynamic_module_callback_udp_listener_filter_config_access_logger_new(self.raw)
-    };
-    if raw.is_null() {
-      return None;
-    }
-    Some(Box::new(EnvoyUdpListenerAccessLoggerImpl { raw }))
-  }
-
   fn define_counter(
     &mut self,
     name: &str,
