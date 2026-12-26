@@ -312,6 +312,20 @@ func (mr *MockUdpListenerFilterConfigHandleMockRecorder) DefineHistogram(name an
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DefineHistogram", reflect.TypeOf((*MockUdpListenerFilterConfigHandle)(nil).DefineHistogram), name)
 }
 
+// EmitAccessLog mocks base method.
+func (m *MockUdpListenerFilterConfigHandle) EmitAccessLog(record shared.UdpListenerAccessLogRecord) bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "EmitAccessLog", record)
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// EmitAccessLog indicates an expected call of EmitAccessLog.
+func (mr *MockUdpListenerFilterConfigHandleMockRecorder) EmitAccessLog(record any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "EmitAccessLog", reflect.TypeOf((*MockUdpListenerFilterConfigHandle)(nil).EmitAccessLog), record)
+}
+
 // GetLoadShedPoint mocks base method.
 func (m *MockUdpListenerFilterConfigHandle) GetLoadShedPoint(name string) shared.LoadShedPoint {
 	m.ctrl.T.Helper()

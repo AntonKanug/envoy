@@ -1828,6 +1828,12 @@ WEAK_STUB(ListenerFilterMaxReadBytes,
           envoy_dynamic_module_callback_listener_filter_max_read_bytes(nullptr))
 WEAK_STUB(ListenerFilterWriteToSocket,
           envoy_dynamic_module_callback_listener_filter_write_to_socket(nullptr, {nullptr, 0}))
+WEAK_STUB(UdpListenerFilterConfigAccessLoggerNew,
+          envoy_dynamic_module_callback_udp_listener_filter_config_access_logger_new(nullptr))
+WEAK_STUB(UdpListenerAccessLoggerEmit,
+          envoy_dynamic_module_callback_udp_listener_access_logger_emit(nullptr, nullptr))
+WEAK_STUB(UdpListenerAccessLoggerDelete,
+          envoy_dynamic_module_callback_udp_listener_access_logger_delete(nullptr))
 WEAK_STUB(UdpListenerFilterGetDatagramDataChunksSize,
           envoy_dynamic_module_callback_udp_listener_filter_get_datagram_data_chunks_size(nullptr))
 WEAK_STUB(UdpListenerFilterGetDatagramDataSize,

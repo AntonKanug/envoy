@@ -1,5 +1,6 @@
 #include "source/extensions/filters/udp/dynamic_modules/factory.h"
 
+#include "source/common/access_log/access_log_impl.h"
 #include "source/common/runtime/runtime_features.h"
 #include "source/extensions/filters/udp/dynamic_modules/filter.h"
 
@@ -26,12 +27,22 @@ DynamicModuleUdpListenerFilterConfigFactory::createFilterFactoryFromProto(
 
   auto dynamic_module = std::move(load_result->loaded);
 
+  std::unique_ptr<UdpListenerAccessLogs> access_logs;
+  if (!proto_config.access_log().empty()) {
+    AccessLog::InstanceSharedPtrVector logs;
+    for (const auto& log_config : proto_config.access_log()) {
+      logs.push_back(AccessLog::AccessLogFactory::fromProto(log_config, context));
+    }
+    access_logs = std::make_unique<UdpListenerAccessLogs>(
+        context.serverFactoryContext().mainThreadDispatcher(), std::move(logs));
+  }
+
   auto filter_config = std::make_shared<DynamicModuleUdpListenerFilterConfig>(
       proto_config, std::move(dynamic_module), context.scope(),
-      context.shouldBypassOverloadManager()
-          ? OptRef<Server::LoadShedPointProvider>()
-          : makeOptRef<Server::LoadShedPointProvider>(
-                context.serverFactoryContext().overloadManager()));
+      context.shouldBypassOverloadManager() ? OptRef<Server::LoadShedPointProvider>()
+                                            : makeOptRef<Server::LoadShedPointProvider>(
+                                                  context.serverFactoryContext().overloadManager()),
+      std::move(access_logs));
 
   // When the runtime guard is enabled, register the metrics namespace as a custom stat namespace.
   // This causes the namespace prefix to be stripped from prometheus output and no envoy_ prefix

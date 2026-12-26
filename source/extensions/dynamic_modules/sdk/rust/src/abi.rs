@@ -8651,6 +8651,90 @@ pub enum envoy_dynamic_module_type_on_udp_listener_filter_status {
     Continue = 0,
     StopIteration = 1,
 }
+/** A handle to the access loggers of one UDP listener filter configuration.
+ OWNERSHIP: The module must release the handle with
+ envoy_dynamic_module_callback_udp_listener_access_logger_delete after its last use.*/
+pub type envoy_dynamic_module_type_udp_listener_access_logger_module_ptr = *mut ::std::os::raw::c_void;
+/** A snapshot of a module-managed UDP session. The module owns the session and chooses when to
+ emit records. Byte counts are cumulative from the downstream perspective. Both addresses must
+ include a port, e.g. "192.0.2.1:443" or "[2001:db8::1]:443".
+
+ OWNERSHIP: The record and its buffers need only remain valid until the emit callback returns.*/
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct envoy_dynamic_module_type_udp_listener_access_log_record {
+    pub log_type: envoy_dynamic_module_type_access_log_type,
+    pub local_address: envoy_dynamic_module_type_module_buffer,
+    pub remote_address: envoy_dynamic_module_type_module_buffer,
+    pub start_time_unix_ns: i64,
+    pub duration_ns: i64,
+    pub bytes_received: u64,
+    pub bytes_sent: u64,
+    pub response_code: u32,
+    pub response_code_details: envoy_dynamic_module_type_module_buffer,
+    pub dynamic_metadata_json: envoy_dynamic_module_type_module_buffer,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    [
+        "Size of envoy_dynamic_module_type_udp_listener_access_log_record",
+    ][::std::mem::size_of::<envoy_dynamic_module_type_udp_listener_access_log_record>()
+        - 112usize];
+    [
+        "Alignment of envoy_dynamic_module_type_udp_listener_access_log_record",
+    ][::std::mem::align_of::<envoy_dynamic_module_type_udp_listener_access_log_record>()
+        - 8usize];
+    [
+        "Offset of field: envoy_dynamic_module_type_udp_listener_access_log_record::log_type",
+    ][::std::mem::offset_of!(
+        envoy_dynamic_module_type_udp_listener_access_log_record, log_type
+    ) - 0usize];
+    [
+        "Offset of field: envoy_dynamic_module_type_udp_listener_access_log_record::local_address",
+    ][::std::mem::offset_of!(
+        envoy_dynamic_module_type_udp_listener_access_log_record, local_address
+    ) - 8usize];
+    [
+        "Offset of field: envoy_dynamic_module_type_udp_listener_access_log_record::remote_address",
+    ][::std::mem::offset_of!(
+        envoy_dynamic_module_type_udp_listener_access_log_record, remote_address
+    ) - 24usize];
+    [
+        "Offset of field: envoy_dynamic_module_type_udp_listener_access_log_record::start_time_unix_ns",
+    ][::std::mem::offset_of!(
+        envoy_dynamic_module_type_udp_listener_access_log_record, start_time_unix_ns
+    ) - 40usize];
+    [
+        "Offset of field: envoy_dynamic_module_type_udp_listener_access_log_record::duration_ns",
+    ][::std::mem::offset_of!(
+        envoy_dynamic_module_type_udp_listener_access_log_record, duration_ns
+    ) - 48usize];
+    [
+        "Offset of field: envoy_dynamic_module_type_udp_listener_access_log_record::bytes_received",
+    ][::std::mem::offset_of!(
+        envoy_dynamic_module_type_udp_listener_access_log_record, bytes_received
+    ) - 56usize];
+    [
+        "Offset of field: envoy_dynamic_module_type_udp_listener_access_log_record::bytes_sent",
+    ][::std::mem::offset_of!(
+        envoy_dynamic_module_type_udp_listener_access_log_record, bytes_sent
+    ) - 64usize];
+    [
+        "Offset of field: envoy_dynamic_module_type_udp_listener_access_log_record::response_code",
+    ][::std::mem::offset_of!(
+        envoy_dynamic_module_type_udp_listener_access_log_record, response_code
+    ) - 72usize];
+    [
+        "Offset of field: envoy_dynamic_module_type_udp_listener_access_log_record::response_code_details",
+    ][::std::mem::offset_of!(
+        envoy_dynamic_module_type_udp_listener_access_log_record, response_code_details
+    ) - 80usize];
+    [
+        "Offset of field: envoy_dynamic_module_type_udp_listener_access_log_record::dynamic_metadata_json",
+    ][::std::mem::offset_of!(
+        envoy_dynamic_module_type_udp_listener_access_log_record, dynamic_metadata_json
+    ) - 96usize];
+};
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
     /** envoy_dynamic_module_on_udp_listener_filter_config_new is called when a new UDP listener filter
@@ -8692,6 +8776,32 @@ unsafe extern "C" {
  destroyed.*/
     pub fn envoy_dynamic_module_on_udp_listener_filter_destroy(
         filter_module_ptr: envoy_dynamic_module_type_udp_listener_filter_module_ptr,
+    );
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** Called during envoy_dynamic_module_on_udp_listener_filter_config_new to obtain a handle for
+ this configuration. Returns null if no access loggers are configured. The handle may outlive
+ the configuration and does not keep it alive.*/
+    pub fn envoy_dynamic_module_callback_udp_listener_filter_config_access_logger_new(
+        config_envoy_ptr: envoy_dynamic_module_type_udp_listener_filter_config_envoy_ptr,
+    ) -> envoy_dynamic_module_type_udp_listener_access_logger_module_ptr;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** Submits a session snapshot from any thread, including a module-owned thread. Returns false
+ for an invalid record or a retired configuration. A true result means the record was queued.
+ Configured filters may suppress it and teardown drops pending records.*/
+    pub fn envoy_dynamic_module_callback_udp_listener_access_logger_emit(
+        logger: envoy_dynamic_module_type_udp_listener_access_logger_module_ptr,
+        record: *const envoy_dynamic_module_type_udp_listener_access_log_record,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /// Releases a handle on any thread. The module must first finish all calls using this handle.
+    pub fn envoy_dynamic_module_callback_udp_listener_access_logger_delete(
+        logger: envoy_dynamic_module_type_udp_listener_access_logger_module_ptr,
     );
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]

@@ -2988,6 +2988,17 @@ WEAK_STUB(envoy_dynamic_module_type_load_shed_point_envoy_ptr,
           envoy_dynamic_module_type_udp_listener_filter_config_envoy_ptr,
           envoy_dynamic_module_type_module_buffer)
 
+WEAK_STUB(envoy_dynamic_module_type_udp_listener_access_logger_module_ptr,
+          envoy_dynamic_module_callback_udp_listener_filter_config_access_logger_new, nullptr,
+          envoy_dynamic_module_type_udp_listener_filter_config_envoy_ptr)
+
+WEAK_STUB(bool, envoy_dynamic_module_callback_udp_listener_access_logger_emit, false,
+          envoy_dynamic_module_type_udp_listener_access_logger_module_ptr,
+          const envoy_dynamic_module_type_udp_listener_access_log_record*)
+
+WEAK_STUB_VOID(envoy_dynamic_module_callback_udp_listener_access_logger_delete,
+               envoy_dynamic_module_type_udp_listener_access_logger_module_ptr)
+
 WEAK_STUB(bool, envoy_dynamic_module_callback_udp_listener_filter_send_datagram, false,
           envoy_dynamic_module_type_udp_listener_filter_envoy_ptr,
           envoy_dynamic_module_type_module_buffer, envoy_dynamic_module_type_module_buffer,

@@ -8586,6 +8586,36 @@ typedef enum envoy_dynamic_module_type_on_udp_listener_filter_status {
   envoy_dynamic_module_type_on_udp_listener_filter_status_StopIteration,
 } envoy_dynamic_module_type_on_udp_listener_filter_status;
 
+/**
+ * A handle to the access loggers of one UDP listener filter configuration.
+ * OWNERSHIP: The module must release the handle with
+ * envoy_dynamic_module_callback_udp_listener_access_logger_delete after its last use.
+ */
+typedef void* envoy_dynamic_module_type_udp_listener_access_logger_module_ptr;
+
+/**
+ * A snapshot of a module-managed UDP session. The module owns the session and chooses when to
+ * emit records. Byte counts are cumulative from the downstream perspective. Both addresses must
+ * include a port, e.g. "192.0.2.1:443" or "[2001:db8::1]:443".
+ *
+ * OWNERSHIP: The record and its buffers need only remain valid until the emit callback returns.
+ */
+typedef struct envoy_dynamic_module_type_udp_listener_access_log_record {
+  // DownstreamStart for admission, UdpPeriodic for updates, UdpSessionEnd for rejection or close.
+  envoy_dynamic_module_type_access_log_type log_type;
+  envoy_dynamic_module_type_module_buffer local_address;
+  envoy_dynamic_module_type_module_buffer remote_address;
+  int64_t start_time_unix_ns;
+  int64_t duration_ns;
+  uint64_t bytes_received;
+  uint64_t bytes_sent;
+  // Zero indicates no response code. Details are optional and must not contain CR or LF.
+  uint32_t response_code;
+  envoy_dynamic_module_type_module_buffer response_code_details;
+  // Optional JSON object under the "envoy.filters.udp_listener.dynamic_modules" metadata namespace.
+  envoy_dynamic_module_type_module_buffer dynamic_metadata_json;
+} envoy_dynamic_module_type_udp_listener_access_log_record;
+
 // =============================================================================
 // UDP Listener Filter Event Hooks
 // =============================================================================
@@ -8633,6 +8663,33 @@ void envoy_dynamic_module_on_udp_listener_filter_destroy(
 // =============================================================================
 // UDP Listener Filter Callbacks
 // =============================================================================
+
+/**
+ * Called during envoy_dynamic_module_on_udp_listener_filter_config_new to obtain a handle for
+ * this configuration. Returns null if no access loggers are configured. The handle may outlive
+ * the configuration and does not keep it alive.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+envoy_dynamic_module_type_udp_listener_access_logger_module_ptr
+envoy_dynamic_module_callback_udp_listener_filter_config_access_logger_new(
+    envoy_dynamic_module_type_udp_listener_filter_config_envoy_ptr config_envoy_ptr);
+
+/**
+ * Submits a session snapshot from any thread, including a module-owned thread. Returns false
+ * for an invalid record or a retired configuration. A true result means the record was queued.
+ * Configured filters may suppress it and teardown drops pending records.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_udp_listener_access_logger_emit(
+    envoy_dynamic_module_type_udp_listener_access_logger_module_ptr logger,
+    const envoy_dynamic_module_type_udp_listener_access_log_record* record);
+
+/**
+ * Releases a handle on any thread. The module must first finish all calls using this handle.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+void envoy_dynamic_module_callback_udp_listener_access_logger_delete(
+    envoy_dynamic_module_type_udp_listener_access_logger_module_ptr logger);
 
 /**
  * envoy_dynamic_module_callback_udp_listener_filter_get_datagram_data_chunks_size is called by the

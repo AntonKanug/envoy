@@ -2,6 +2,7 @@ syntax = "proto3";
 
 package envoy.extensions.filters.udp.dynamic_modules.v3;
 
+import "envoy/config/accesslog/v3/accesslog.proto";
 import "envoy/extensions/dynamic_modules/v3/dynamic_modules.proto";
 
 import "google/protobuf/any.proto";
@@ -63,4 +64,10 @@ message DynamicModuleUdpListenerFilter {
   //    value: aGVsbG8=  # echo -n "hello" | base64
   //
   google.protobuf.Any filter_config = 3;
+
+  // :ref:`Access logs <arch_overview_access_logs>` for sessions managed by the module. The module
+  // decides when to submit a session snapshot. The filter never logs individual datagrams
+  // automatically. Delivery is asynchronous and pending records may be dropped when this
+  // configuration is destroyed. If empty, session access logging is disabled.
+  repeated config.accesslog.v3.AccessLog access_log = 4;
 }
